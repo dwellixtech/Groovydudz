@@ -28,11 +28,10 @@ const nav = [
 
 type Toast = { id: number; message: string; tone: "success" | "error" };
 type AdminStatus = "checking" | "signed_out" | "ready" | "config_error" | "error";
-type ConnectOptions = { force?: boolean; showChecking?: boolean };
 
 function adminErrorMessage(error: unknown) {
   if (error instanceof ApiError) {
-    if (error.status === 401) return "You are signed in, but the API rejected the Supabase session. Check the API Supabase JWT settings.";
+    if (error.status === 401) return "Your session could not be verified. Please sign in again.";
     if (error.status === 403) return "You are signed in, but this account is not an active staff member for GroovyDudz.";
     return error.message;
   }
@@ -49,9 +48,8 @@ export function AdminApp() {
   const [menuOpen, setMenuOpen] = useState(false);
   const [status, setStatus] = useState<AdminStatus>("checking");
   const [connectionError, setConnectionError] = useState("");
-  const connectedToken = useRef<string | null>(null);
-  const connectionRun = useRef(0);
-  const connectionPromise = useRef<Promise<void> | null>(null);
+  const statusRef = useRef<AdminStatus>("checking");
+  const loading = useRef<Promise<void> | null>(null);
 
   const toast = useCallback((message: string, tone: "success" | "error" = "success") => {
     const id = Date.now() + Math.random();
@@ -59,81 +57,66 @@ export function AdminApp() {
     window.setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 3500);
   }, []);
 
-  const clearAdminData = useCallback(() => {
+  const changeStatus = useCallback((next: AdminStatus) => {
+    statusRef.current = next;
+    setStatus(next);
+  }, []);
+
+  const signedOut = useCallback(() => {
     setBackend(null);
     setProducts([]);
     setCollections([]);
     setPolicies([]);
-  }, []);
+    setConnectionError("");
+    changeStatus("signed_out");
+  }, [changeStatus]);
 
-  const connect = useCallback(async (options: ConnectOptions = {}) => {
-    const { force = false, showChecking = true } = options;
-    if (connectionPromise.current) {
-      await connectionPromise.current;
-      if (!force) return;
-    }
-
-    const run = ++connectionRun.current;
+  // Loads the admin once per sign-in. Supabase refreshes the token in the background and every API
+  // call reads the current token itself, so token refreshes never need to re-run this.
+  const connect = useCallback(async () => {
+    if (loading.current) return loading.current;
     const task = (async () => {
-      if (showChecking) setStatus((current) => (current === "ready" ? current : "checking"));
-      setConnectionError("");
       if (!supabase || !supabaseConfigured) {
-        connectedToken.current = null;
-        clearAdminData();
-        setStatus("config_error");
+        changeStatus("config_error");
         return;
       }
       const { data } = await supabase.auth.getSession();
-      const token = data.session?.access_token ?? null;
-      if (!token) {
-        connectedToken.current = null;
-        clearAdminData();
-        setStatus("signed_out");
+      if (!data.session) {
+        signedOut();
         return;
       }
-      if (!force && token === connectedToken.current) return;
+      if (statusRef.current !== "ready") changeStatus("checking");
+      setConnectionError("");
       try {
         const [p, c, pl] = await Promise.all([liveBackend.products(), liveBackend.collections(), liveBackend.policies()]);
-        if (run !== connectionRun.current) return;
         setProducts(p);
         setCollections(c);
         setPolicies(pl);
         setBackend(liveBackend);
-        connectedToken.current = token;
-        setStatus("ready");
+        changeStatus("ready");
       } catch (error) {
-        if (run !== connectionRun.current) return;
-        connectedToken.current = null;
-        clearAdminData();
         setConnectionError(adminErrorMessage(error));
-        setStatus("error");
+        changeStatus("error");
       }
     })();
-
-    connectionPromise.current = task;
+    loading.current = task;
     try {
       await task;
     } finally {
-      if (connectionPromise.current === task) connectionPromise.current = null;
+      loading.current = null;
     }
-  }, [clearAdminData]);
+  }, [changeStatus, signedOut]);
 
   useEffect(() => {
-    connect({ force: true });
+    void connect();
     if (!supabase) return;
     const { data } = supabase.auth.onAuthStateChange((event) => {
-      if (event === "INITIAL_SESSION") return;
-      if (event === "SIGNED_OUT") {
-        connectedToken.current = null;
-        clearAdminData();
-        setConnectionError("");
-        setStatus("signed_out");
-        return;
-      }
-      if (event === "SIGNED_IN" || event === "TOKEN_REFRESHED") void connect({ showChecking: false });
+      if (event === "SIGNED_OUT") signedOut();
+      // Supabase also fires SIGNED_IN when the tab regains focus; only load if we aren't already in.
+      else if (event === "SIGNED_IN" && statusRef.current !== "ready") void connect();
     });
     return () => data.subscription.unsubscribe();
-  }, [clearAdminData, connect]);
+  }, [connect, signedOut]);
 
   useEffect(() => setMenuOpen(false), [path]);
 
@@ -158,7 +141,7 @@ export function AdminApp() {
   if (!backend || status !== "ready") {
     return (
       <>
-        <AdminAuthScreen status={status} error={connectionError} onRetry={() => connect({ force: true })} />
+        <AdminAuthScreen status={status} error={connectionError} onRetry={connect} />
         {toastStack}
       </>
     );
@@ -221,7 +204,7 @@ export function AdminApp() {
             <a href={storefrontPath()} target="_blank" rel="noreferrer" className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium hover:bg-white/10">
               <ExternalLink size={14} /> <span className="hidden sm:inline">View store</span>
             </a>
-            <button onClick={() => supabase?.auth.signOut().then(() => connect())} aria-label="Sign out" className="grid h-8 w-8 place-items-center rounded-lg hover:bg-white/10">
+            <button onClick={() => void supabase?.auth.signOut()} aria-label="Sign out" className="grid h-8 w-8 place-items-center rounded-lg hover:bg-white/10">
               <LogOut size={15} />
             </button>
           </div>
@@ -286,9 +269,23 @@ function AdminAuthScreen({ status, error, onRetry }: { status: AdminStatus; erro
   );
 }
 
+// Turn on once the Google provider is enabled in Supabase (Auth -> Providers -> Google).
+const googleSignInEnabled = import.meta.env.VITE_ENABLE_GOOGLE_SIGNIN === "true";
+
 function SignInForm({ onSuccess }: { onSuccess(): Promise<void> }) {
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
+
+  async function signInWithGoogle() {
+    if (!supabase) return;
+    setMessage("");
+    // Redirects to Google and back; Supabase picks the session up from the return URL.
+    const { error } = await supabase.auth.signInWithOAuth({
+      provider: "google",
+      options: { redirectTo: new URL(adminPath(), window.location.origin).href, queryParams: { prompt: "select_account" } },
+    });
+    if (error) setMessage(error.message);
+  }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -310,6 +307,16 @@ function SignInForm({ onSuccess }: { onSuccess(): Promise<void> }) {
       <Button variant="primary" type="submit" loading={busy}>
         Sign in
       </Button>
+      {googleSignInEnabled && (
+        <>
+          <div className="flex items-center gap-2 text-[11px] uppercase tracking-wide text-admin-muted">
+            <span className="h-px flex-1 bg-black/10" /> or <span className="h-px flex-1 bg-black/10" />
+          </div>
+          <Button type="button" onClick={() => void signInWithGoogle()}>
+            Continue with Google
+          </Button>
+        </>
+      )}
     </form>
   );
 }

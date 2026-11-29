@@ -33,7 +33,13 @@ const ADMIN_REQUEST_TIMEOUT_MS = 25000;
 // The placeholder URL from .env.example counts as "not configured".
 export const supabaseConfigured = Boolean(supabaseUrl && supabaseKey && !supabaseUrl.includes("your-project"));
 
-export const supabase: SupabaseClient | null = supabaseConfigured ? createClient(supabaseUrl, supabaseKey) : null;
+// Sessions persist in localStorage and refresh in the background, so staff stay signed in across
+// reloads and tabs until they sign out (or the refresh token is revoked).
+export const supabase: SupabaseClient | null = supabaseConfigured
+  ? createClient(supabaseUrl, supabaseKey, {
+      auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true, flowType: "pkce" },
+    })
+  : null;
 
 export type AdminTheme = {
   draft: ThemeDocument | Record<string, never>;
@@ -42,9 +48,9 @@ export type AdminTheme = {
   updated_at: string | null;
 };
 
-async function authHeaders(): Promise<HeadersInit> {
+async function authHeaders(forceRefresh = false): Promise<HeadersInit> {
   if (!supabase) return {};
-  const { data } = await supabase.auth.getSession();
+  const { data } = forceRefresh ? await supabase.auth.refreshSession() : await supabase.auth.getSession();
   const token = data.session?.access_token;
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
@@ -75,15 +81,18 @@ async function errorMessage(response: Response) {
   return text || `Request failed (${response.status})`;
 }
 
-async function request<T>(path: string, init: RequestInit = {}, admin = false): Promise<T> {
+async function request<T>(path: string, init: RequestInit = {}, admin = false, retried = false): Promise<T> {
   const headers = new Headers(init.headers);
   headers.set("Content-Type", "application/json");
   if (admin) {
-    const auth = await authHeaders();
+    const auth = await authHeaders(retried);
     Object.entries(auth).forEach(([key, value]) => headers.set(key, value));
   }
   const timeoutMs = admin ? ADMIN_REQUEST_TIMEOUT_MS : PUBLIC_REQUEST_TIMEOUT_MS;
   const response = await fetch(`${apiBaseUrl}${path}`, { ...init, headers, signal: init.signal ?? AbortSignal.timeout(timeoutMs) });
+  // A token can expire between reading it and the API checking it (e.g. a laptop waking up):
+  // refresh once and retry before treating it as a real auth failure.
+  if (admin && response.status === 401 && !retried) return request<T>(path, init, admin, true);
   if (!response.ok) {
     throw new ApiError(response.status, await errorMessage(response));
   }
@@ -130,7 +139,8 @@ export const api = {
   refreshShipment: (id: string) => request<Fulfillment>(`/admin/shipments/${id}/refresh`, { method: "POST", signal: AbortSignal.timeout(30000) }, true),
   cancelShipment: (id: string) => request<Fulfillment>(`/admin/shipments/${id}/cancel`, { method: "POST", signal: AbortSignal.timeout(30000) }, true),
   shipmentLabel: async (id: string) => {
-    const response = await fetch(`${apiBaseUrl}/admin/shipments/${id}/label`, { headers: await authHeaders() });
+    let response = await fetch(`${apiBaseUrl}/admin/shipments/${id}/label`, { headers: await authHeaders() });
+    if (response.status === 401) response = await fetch(`${apiBaseUrl}/admin/shipments/${id}/label`, { headers: await authHeaders(true) });
     if (!response.ok) throw new ApiError(response.status, await errorMessage(response));
     return response.blob();
   },

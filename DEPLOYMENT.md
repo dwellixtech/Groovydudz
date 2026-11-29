@@ -8,7 +8,7 @@ Everything below the "Manual steps" heading still needs **you** to do it.
 |---|---|---|---|
 | Storefront | https://groovydudz.com | `groovydudz-store` | `frontend/` (`npm run build` -> `dist`) |
 | Admin | https://admin.groovydudz.com | `groovydudz-admin` | `frontend/` (`npm run build:admin` -> `dist-admin`) |
-| API | https://api.groovydudz.com | `groovydudz-api` | `backend/` (FastAPI, region `dub1` = Dublin, next to the database) |
+| API | https://api.groovydudz.com | `groovydudz-api` | `backend/` (FastAPI, region `sin1` = Singapore, next to the Supabase database in ap-southeast-1) |
 | Database / auth | Supabase project `mntnwncgoxtppaiqwygj` (org **GroovyDudz**, eu-west-1) | — | — |
 
 Admin login: `groovydudz@gmail.com` + your 6-digit PIN.

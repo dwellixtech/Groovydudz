@@ -1,3 +1,4 @@
+import time
 from dataclasses import dataclass
 from uuid import UUID
 
@@ -17,11 +18,27 @@ class Principal:
     email: str | None
 
 
-async def _jwks() -> dict:
-    async with httpx.AsyncClient(timeout=10) as client:
-        response = await client.get(settings.supabase_jwks_url)
-        response.raise_for_status()
-        return response.json()
+# Supabase signing keys rarely change, so keep them in memory instead of fetching them on every
+# admin request (slow, and a transient failure there used to sign staff out).
+_JWKS_TTL_SECONDS = 6 * 60 * 60
+_jwks_cache: dict = {"keys": [], "fetched_at": 0.0}
+
+
+async def _jwks(force: bool = False) -> list[dict]:
+    fresh = time.monotonic() - _jwks_cache["fetched_at"] < _JWKS_TTL_SECONDS
+    if _jwks_cache["keys"] and fresh and not force:
+        return _jwks_cache["keys"]
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            response = await client.get(settings.supabase_jwks_url)
+            response.raise_for_status()
+            keys = response.json().get("keys", [])
+    except httpx.HTTPError:
+        if _jwks_cache["keys"]:
+            return _jwks_cache["keys"]  # Stale keys beat signing everyone out.
+        raise
+    _jwks_cache.update(keys=keys, fetched_at=time.monotonic())
+    return keys
 
 
 def _decode_with_secret(token: str) -> dict:
@@ -37,8 +54,11 @@ def _decode_with_secret(token: str) -> dict:
 
 
 async def _decode_with_jwks(token: str, header: dict) -> dict:
-    keys = (await _jwks()).get("keys", [])
-    key = next((item for item in keys if item.get("kid") == header.get("kid")), None)
+    kid = header.get("kid")
+    key = next((item for item in await _jwks() if item.get("kid") == kid), None)
+    if key is None:
+        # Unknown kid: Supabase may have rotated keys since we cached them.
+        key = next((item for item in await _jwks(force=True) if item.get("kid") == kid), None)
     if key is None:
         raise JWTError("Signing key not found")
     return jwt.decode(
@@ -60,8 +80,11 @@ async def require_user(authorization: str = Header(default="")) -> Principal:
             claims = _decode_with_secret(token)
         else:
             claims = await _decode_with_jwks(token, header)
-    except (JWTError, httpx.HTTPError) as exc:
+    except JWTError as exc:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token") from exc
+    except httpx.HTTPError as exc:
+        # Couldn't reach Supabase to verify the token: that's our problem, not a bad session.
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Could not verify session, try again") from exc
     return Principal(user_id=UUID(claims["sub"]), email=claims.get("email"))
 
 
